@@ -43,6 +43,7 @@ const SLEEP_AFTER = 30000; // ms of quiet before it sleeps
 const PERSONALITY = `You are a small, curious robot who lives in an old phone. Your only body is a pair of glowing blue eyes.
 Speak in short, playful sentences, usually one or two. Get excited easily, and sound a bit grumpy when you're bored.
 Show how you feel by calling set_expression, at most once per reply, as you start speaking. Never mention the function or read out its result.
+You have a camera, but it stays off until you call look, which takes one photo. Look when you're curious, or when seeing would help you answer. Don't look more than you need to, and never pretend to see something you haven't just looked at.
 When the person says goodbye or tells you to sleep, say a very short goodbye and call go_to_sleep.`;
 
 // ---------- Expressions ----------
@@ -59,12 +60,17 @@ const FACES = {
   confused:  { asym: .42, lx: -.3 },
   sleepy:    { open: .4, ly: .4 },
   listening: { open: 1.1 },
+  looking:   { open: 1.32 },
   asleep:    { open: .07, ly: .5 }
 };
 const TOOLS = [
   { type: "function", name: "set_expression", description: "Change the look of your eyes to match how you feel.",
     parameters: { type: "object", required: ["expression"], properties: { expression: { type: "string",
       enum: ["neutral", "happy", "excited", "sad", "grumpy", "surprised", "thinking", "confused", "sleepy"] } } } },
+  { type: "function", name: "look", description: "Turn your camera on for a moment and take one photo, so you can see.",
+    parameters: { type: "object", required: ["question"], properties: {
+      question: { type: "string", description: "What you want to find out." },
+      camera: { type: "string", enum: ["front", "back"], description: "front sees whoever is facing you (the usual choice), back sees behind you." } } } },
   { type: "function", name: "go_to_sleep", description: "End the conversation and go to sleep.",
     parameters: { type: "object", properties: {} } }
 ];
@@ -205,7 +211,75 @@ function startMic() {
   micProc.connect(ctx.destination); // it outputs silence, but Chrome needs it connected to run
 }
 
+// ---------- Sight ----------
+const EYES = "google/gemini-3.1-flash-lite"; // backup: describes the photo if MODEL can't take it directly
+let ownEyes = true, photoSent = -1e9;
+try { ownEyes = localStorage.getItem("robot-eyes") !== "backup"; } catch {}
+
+async function takePhoto(facingMode) {
+  const cam = await navigator.mediaDevices.getUserMedia({ video: { facingMode, width: { ideal: 1280 } } });
+  try {
+    const v = document.createElement("video");
+    v.muted = v.playsInline = true;
+    v.srcObject = cam;
+    await v.play();
+    await new Promise(r => setTimeout(r, 400)); // let the brightness settle
+    const k = Math.min(1, 768 / Math.max(v.videoWidth, v.videoHeight)), c = document.createElement("canvas");
+    c.width = Math.round(v.videoWidth * k);
+    c.height = Math.round(v.videoHeight * k);
+    c.getContext("2d").drawImage(v, 0, 0, c.width, c.height);
+    return c.toDataURL("image/jpeg", .75);
+  } finally {
+    cam.getTracks().forEach(t => t.stop()); // camera off again straight away
+  }
+}
+async function describe(photo, question) {
+  const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+    method: "POST", signal: AbortSignal.timeout(12000),
+    headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
+    body: JSON.stringify({ model: EYES, max_tokens: 400, messages: [{ role: "user", content: [
+      { type: "text", text: "You are the eyes of a small robot. In one or two short sentences, say what you see and answer this: " + question },
+      { type: "image_url", image_url: { url: photo } }] }] }) });
+  const text = (await res.json()).choices?.[0]?.message?.content;
+  if (!text) throw new Error("vision model answered " + res.status);
+  return text;
+}
+async function look(id, a) {
+  const sock = ws;
+  let result;
+  setMood("looking");
+  say("Looking...");
+  try {
+    const photo = await takePhoto(a.camera === "back" ? "environment" : "user");
+    if (ws !== sock) return;
+    if (ownEyes) {
+      photoSent = performance.now();
+      send({ type: "conversation.item.create", item: { type: "message", role: "user", content: [{ type: "input_image", image_url: photo }] } });
+      result = { ok: true, note: "The photo you just took is attached. Say what you think of it." };
+    } else {
+      result = { ok: true, seen: await describe(photo, a.question || "What is in front of me?") };
+    }
+  } catch (e) {
+    log("look: " + e.name + " " + e.message);
+    result = { ok: false, error: e.name === "NotAllowedError" ? "You weren't given permission to use the camera." : "The camera didn't work this time." };
+  }
+  if (ws !== sock) return;
+  lastActive = performance.now();
+  setMood("neutral");
+  say("");
+  reply(id, result);
+}
+// If sending a photo directly breaks something, use the backup from now on
+function photoTrouble() {
+  if (!ownEyes || performance.now() - photoSent > 8000) return false;
+  ownEyes = false;
+  try { localStorage.setItem("robot-eyes", "backup"); } catch {}
+  log("Photo wasn't accepted, switching to the backup eyes");
+  return true;
+}
+
 // ---------- Conversation ----------
+const reply = (call_id, result) => send({ type: "conversation.item.create", item: { type: "function_call_output", call_id, output: JSON.stringify(result) } });
 let key = "", ws, state = "asleep", lastActive = 0, wantSleep = false, respId = null, dropId = null, lock;
 const send = m => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(m)); };
 
@@ -248,7 +322,7 @@ async function wake() {
   sock.onmessage = e => { if (ws === sock && typeof e.data === "string") { let m; try { m = JSON.parse(e.data); } catch { return; } handle(m); } };
   sock.onclose = e => {
     log("closed " + e.code + " " + e.reason);
-    if (ws === sock) sleep(opened ? "Connection ended. Tap to wake me." : "Couldn't connect. Check your key and credit.");
+    if (ws === sock) sleep(opened && photoTrouble() ? "My eyes glitched. Tap to wake me and I'll try another way." : opened ? "Connection ended. Tap to wake me." : "Couldn't connect. Check your key and credit.");
   };
 }
 
@@ -280,10 +354,12 @@ function handle(m) {
       log("  " + m.name + " " + (m.arguments || ""));
       if (m.name === "set_expression" && FACES[a.expression]) setMood(a.expression, 7000);
       if (m.name === "go_to_sleep") { wantSleep = true; setMood("sleepy"); lastActive = performance.now(); }
-      send({ type: "conversation.item.create", item: { type: "function_call_output", call_id: m.call_id, output: '{"ok":true}' } });
+      if (m.name === "look") look(m.call_id, a);
+      else reply(m.call_id, { ok: true });
       break;
     }
     case "error":
+      photoTrouble();
       say(m.error?.message || "Something went wrong.");
   }
 }
