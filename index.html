@@ -212,10 +212,6 @@ function startMic() {
 }
 
 // ---------- Sight ----------
-const EYES = "google/gemini-3.1-flash-lite"; // backup: describes the photo if MODEL can't take it directly
-let ownEyes = true, photoSent = -1e9;
-try { ownEyes = localStorage.getItem("robot-eyes") !== "backup"; } catch {}
-
 async function takePhoto(facingMode) {
   const cam = await navigator.mediaDevices.getUserMedia({ video: { facingMode, width: { ideal: 1280 } } });
   try {
@@ -233,51 +229,28 @@ async function takePhoto(facingMode) {
     cam.getTracks().forEach(t => t.stop()); // camera off again straight away
   }
 }
-async function describe(photo, question) {
-  const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-    method: "POST", signal: AbortSignal.timeout(12000),
-    headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
-    body: JSON.stringify({ model: EYES, max_tokens: 400, messages: [{ role: "user", content: [
-      { type: "text", text: "You are the eyes of a small robot. In one or two short sentences, say what you see and answer this: " + question },
-      { type: "image_url", image_url: { url: photo } }] }] }) });
-  const text = (await res.json()).choices?.[0]?.message?.content;
-  if (!text) throw new Error("vision model answered " + res.status);
-  return text;
-}
 async function look(id, a) {
   const sock = ws;
-  let result;
+  let result, problem = "";
   setMood("looking");
   say("Looking...");
   try {
     const photo = await takePhoto(a.camera === "back" ? "environment" : "user");
     if (ws !== sock) return;
-    if (ownEyes) {
-      photoSent = performance.now();
-      send({ type: "conversation.item.create", item: { type: "message", role: "user", content: [{ type: "input_image", image_url: photo }] } });
-      result = { ok: true, note: "The photo you just took is attached. Say what you think of it." };
-    } else {
-      result = { ok: true, seen: await describe(photo, a.question || "What is in front of me?") };
-    }
+    log("photo taken, " + Math.round(photo.length / 1365) + " KB");
+    send({ type: "conversation.item.create", item: { type: "message", role: "user", content: [{ type: "input_image", image_url: photo }] } });
+    result = { ok: true, note: "The photo you just took is attached. Say what you think of it." };
   } catch (e) {
-    log("look: " + e.name + " " + e.message);
-    result = { ok: false, error: e.name === "NotAllowedError" ? "You weren't given permission to use the camera." : "The camera didn't work this time." };
+    problem = "Camera failed: " + e.name + " " + e.message;
+    log(problem);
+    result = { ok: false, error: problem };
   }
   if (ws !== sock) return;
   lastActive = performance.now();
   setMood("neutral");
-  say("");
+  say(problem);
   reply(id, result);
 }
-// If sending a photo directly breaks something, use the backup from now on
-function photoTrouble() {
-  if (!ownEyes || performance.now() - photoSent > 8000) return false;
-  ownEyes = false;
-  try { localStorage.setItem("robot-eyes", "backup"); } catch {}
-  log("Photo wasn't accepted, switching to the backup eyes");
-  return true;
-}
-
 // ---------- Conversation ----------
 const reply = (call_id, result) => send({ type: "conversation.item.create", item: { type: "function_call_output", call_id, output: JSON.stringify(result) } });
 let key = "", ws, state = "asleep", lastActive = 0, wantSleep = false, respId = null, dropId = null, lock;
@@ -322,7 +295,7 @@ async function wake() {
   sock.onmessage = e => { if (ws === sock && typeof e.data === "string") { let m; try { m = JSON.parse(e.data); } catch { return; } handle(m); } };
   sock.onclose = e => {
     log("closed " + e.code + " " + e.reason);
-    if (ws === sock) sleep(opened && photoTrouble() ? "My eyes glitched. Tap to wake me and I'll try another way." : opened ? "Connection ended. Tap to wake me." : "Couldn't connect. Check your key and credit.");
+    if (ws === sock) sleep(opened ? "Connection ended (" + e.code + (e.reason ? ": " + e.reason : "") + "). Tap to wake me." : "Couldn't connect. Check your key and credit.");
   };
 }
 
@@ -359,7 +332,6 @@ function handle(m) {
       break;
     }
     case "error":
-      photoTrouble();
       say(m.error?.message || "Something went wrong.");
   }
 }
