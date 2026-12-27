@@ -86,12 +86,13 @@ addEventListener("deviceorientation", e => {
   }
   prevQ = q;
   lastEvent = now;
+  if (hist.length && now - hist[hist.length - 1][0] > 150) hist = [[now - 16, hist[hist.length - 1][1]]];
   hist.push([now, yaw]);
   while (hist.length > 2 && now - hist[1][0] > 100) hist.shift();
 });
 // degrees per second over the last 0.1 s
 function rate() {
-  if (hist.length < 2 || performance.now() - lastEvent > 300) return 0;
+  if (hist.length < 2 || performance.now() - lastEvent > 150) return 0; // the sensor goes quiet when nothing moves
   const a = hist[0], b = hist[hist.length - 1];
   return b[0] > a[0] ? (b[1] - a[1]) / (b[0] - a[0]) * 1000 : 0;
 }
@@ -100,8 +101,8 @@ async function sensorReady() {
   if (window.DeviceOrientationEvent?.requestPermission) { // some browsers ask first
     answer = await DeviceOrientationEvent.requestPermission().catch(() => "denied");
   }
-  for (let i = 0; i < 20 && performance.now() - lastEvent > 300; i++) await sleepMs(100);
-  if (!lastEvent || performance.now() - lastEvent > 300) throw new Error(answer === "granted" ?
+  for (let i = 0; i < 20 && !lastEvent; i++) await sleepMs(100);
+  if (!lastEvent) throw new Error(answer === "granted" ?
     "I'm not getting anything from the motion sensor." : "I need permission to use the motion sensor.");
 }
 
@@ -149,14 +150,13 @@ async function frame(id) {
   await new Promise(requestAnimationFrame);
   track((performance.now() - t) / 1000);
   if (id !== run) throw new Stopped();
-  if (performance.now() - lastEvent > 500) throw new Error("The motion sensor stopped.");
 }
 async function pause(id, ms) { const t = performance.now(); while (performance.now() - t < ms) await frame(id); }
 
 // Lights off, then wait until it has really stopped turning
 async function settle(id) {
   off();
-  hint("stop");
+  hint("stop", "stay facing this way");
   const t0 = performance.now();
   let still = t0;
   while (performance.now() - t0 < 3000) {
@@ -176,7 +176,7 @@ async function coast(id, dir, speed) {
 // dir: 1 is left, -1 is right. start is the heading to measure from.
 async function turn(id, dir, deg, start = yaw) {
   const t0 = performance.now();
-  hint(dir > 0 ? "left" : "right", deg + "°");
+  hint(dir > 0 ? "left" : "right", $("pretend").checked ? "keep turning until it says stop" : deg + "°");
   while ((yaw - start + pending()) * dir < deg) {
     wheels(dir < 0, dir > 0);
     await frame(id);
@@ -210,7 +210,7 @@ async function straight(id, sec, correct = true, start = yaw) {
 async function probe(id, side) {
   const start = yaw, t0 = performance.now();
   let t15 = 0;
-  hint(side === "left" ? "right" : "left", "light on the " + side); // a wheel on the left pushes it right
+  hint(side, "keep turning until it says stop"); // a person turns towards the light
   patches(side === "left", side === "right");
   while (Math.abs(yaw - start) < 60) {
     await frame(id);
@@ -272,9 +272,10 @@ async function drive(id, steps) {
 }
 
 // ---------- Running and stopping ----------
-let lock;
+let lock, why = "";
 async function start(job) {
   const id = ++run;
+  why = "";
   try {
     await sensorReady();
     shown = null;
@@ -283,24 +284,27 @@ async function start(job) {
     navigator.wakeLock?.request("screen").then(l => { lock = l; }).catch(() => {});
     await job(id);
   } catch (e) {
-    log(e instanceof Stopped ? "Stopped." : e.message);
+    why = e instanceof Stopped ? why : e.message;
+    log(why);
   }
-  if (id === run) finish();
+  if (id === run) finish(why);
+  else if (why) $("status").textContent = why;
 }
-function finish() {
+function finish(reason = "") {
+  why = reason;
   run++;
   off();
   $("stage").hidden = true;
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   lock?.release().catch(() => {});
   lock = null;
-  showStatus();
+  reason ? $("status").textContent = reason : showStatus();
 }
 function showStatus() {
   $("status").textContent = cfg.done ? "Calibrated. Tap the screen while it's driving to stop." : "Not calibrated yet.";
 }
-$("stage").onclick = finish;
-document.addEventListener("visibilitychange", () => { if (document.hidden && !$("stage").hidden) finish(); });
+$("stage").onclick = () => finish("Stopped because the screen was tapped.");
+document.addEventListener("visibilitychange", () => { if (document.hidden && !$("stage").hidden) finish("Stopped because the page was hidden."); });
 
 $("cal").onclick = () => start(calibrate);
 $("go").onclick = () => {
