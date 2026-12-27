@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0B0D10">
+<title>Robot</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0B0D10; color: #dfe7ea; font: 17px/1.45 system-ui, sans-serif; overflow: hidden; }
+  #face { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: manipulation; }
+  #msg { position: fixed; left: 24px; right: 24px; bottom: max(28px, env(safe-area-inset-bottom)); text-align: center; color: #8fa0a6; pointer-events: none; }
+  #setup { position: fixed; inset: 0; display: grid; place-content: center; padding: 24px; background: #0B0D10; }
+  #setup[hidden], #log[hidden] { display: none; }
+  #setup form { width: min(340px, 86vw); }
+  input[type=password], button { font: inherit; width: 100%; box-sizing: border-box; min-height: 50px; padding: 0 14px; border-radius: 12px; border: 1px solid #45525a; margin: 8px 0; }
+  input[type=password] { background: #171b20; color: #fff; }
+  button { background: #6FE3F5; color: #06242a; border: 0; font-weight: 600; }
+  .row { display: flex; gap: 10px; align-items: center; margin: 8px 0; min-height: 44px; }
+  .row input { width: 22px; height: 22px; }
+  #logBtn { position: fixed; top: max(8px, env(safe-area-inset-top)); right: 8px; width: 48px; min-height: 48px; background: none; color: #45525a; margin: 0; }
+  #log { position: fixed; inset: 64px 12px 90px; overflow: auto; background: #171b20; border-radius: 12px; padding: 12px; font: 12px/1.5 monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<canvas id="face" role="img" aria-label="Robot face. Tap to wake or sleep."></canvas>
+<div id="msg" role="status"></div>
+<div id="log" hidden></div>
+<button id="logBtn" aria-label="Show or hide the log">?</button>
+<div id="setup">
+  <form id="form">
+    <label for="key">OpenRouter key</label>
+    <input id="key" type="password" autocomplete="off" placeholder="sk-or-...">
+    <label class="row"><input id="remember" type="checkbox"> Remember it on this phone</label>
+    <button>Start</button>
+  </form>
+</div>
+
+<script>
+// ---------- Settings ----------
+const MODEL = "google/gemini-3.8-live";
+const RATE = 24000;
+const SLEEP_AFTER = 30000; // ms of quiet before it sleeps
+const PERSONALITY = `You are a small, curious robot who lives in an old phone. Your only body is a pair of glowing blue eyes.
+Speak in short, playful sentences, usually one or two. Get excited easily, and sound a bit grumpy when you're bored.
+Show how you feel by calling set_expression, at most once per reply, as you start speaking. Never mention the function or read out its result.
+When the person says goodbye or tells you to sleep, say a very short goodbye and call go_to_sleep.`;
+
+// ---------- Expressions ----------
+// open: eye height, lx/ly: gaze, hap: cheeks up, lid/tilt: brow shape (+ grumpy, - sad), asym: right eye smaller
+const base = { open: 1, lx: 0, ly: 0, hap: 0, lid: 0, tilt: 0, asym: 0 };
+const FACES = {
+  neutral:   {},
+  happy:     { hap: 1 },
+  excited:   { hap: .75, open: 1.15 },
+  sad:       { lid: .35, tilt: -.38, ly: .4, open: .9 },
+  grumpy:    { lid: .38, tilt: .36 },
+  surprised: { open: 1.25 },
+  thinking:  { lx: .8, ly: -.8, open: .85, asym: .18 },
+  confused:  { asym: .42, lx: -.3 },
+  sleepy:    { open: .4, ly: .4 },
+  listening: { open: 1.1 },
+  asleep:    { open: .07, ly: .5 }
+};
+const TOOLS = [
+  { type: "function", name: "set_expression", description: "Change the look of your eyes to match how you feel.",
+    parameters: { type: "object", required: ["expression"], properties: { expression: { type: "string",
+      enum: ["neutral", "happy", "excited", "sad", "grumpy", "surprised", "thinking", "confused", "sleepy"] } } } },
+  { type: "function", name: "go_to_sleep", description: "End the conversation and go to sleep.",
+    parameters: { type: "object", properties: {} } }
+];
+
+const $ = id => document.getElementById(id);
+const say = t => { $("msg").textContent = t; };
+const log = t => {
+  const l = $("log");
+  l.textContent = (l.textContent + new Date().toLocaleTimeString() + " " + t + "\n").slice(-12000);
+  l.scrollTop = l.scrollHeight;
+};
+
+// ---------- Face ----------
+let mood = "asleep", moodUntil = 0;
+function setMood(m, ms = 0) { mood = m; moodUntil = ms ? performance.now() + ms : 0; }
+
+const cv = $("face"), g = cv.getContext("2d");
+const cur = { ...base, ...FACES.asleep }, vel = {};
+let gazeX = 0, gazeY = 0, nextGaze = 0, nextBlink = 2000, blinkStart = -1e9, last = 0;
+
+function eye(x, side, s, p, t, level) {
+  const o = Math.max(.06, p.open * (side > 0 ? 1 - p.asym : 1) * (1 + level * .22));
+  const w = 62 * (1 + (1 - Math.min(1, o)) * .16), h = 78 * o;
+  g.save();
+  g.translate(x, 0);
+  g.fillStyle = "#6FE3F5";
+  g.beginPath();
+  g.roundRect(-w / 2, -h / 2, w, h, Math.min(22, h / 2));
+  g.fill();
+  g.fillStyle = "#0B0D10";
+  if (p.hap > .02) {
+    g.beginPath();
+    g.ellipse(0, 80 - p.hap * 42, 50, 38, 0, 0, 7);
+    g.fill();
+  }
+  if (p.lid > .02) {
+    g.translate(0, -h / 2 + h * p.lid * .8);
+    g.rotate(-side * p.tilt);
+    g.fillRect(-46, -90, 92, 90);
+  }
+  g.restore();
+}
+
+function draw(t) {
+  requestAnimationFrame(draw);
+  const dt = Math.min(.033, (t - last) / 1000 || 0);
+  last = t;
+  const dpr = Math.min(devicePixelRatio || 1, 2), W = innerWidth, H = innerHeight;
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
+    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+  }
+  if (moodUntil && t > moodUntil) setMood("neutral");
+  if (t > nextGaze) {
+    gazeX = (Math.random() - .5) * .9; gazeY = (Math.random() - .5) * .5;
+    nextGaze = t + 900 + Math.random() * 2200;
+  }
+  if (t > nextBlink) { blinkStart = t; nextBlink = t + 1800 + Math.random() * 3200; }
+
+  const goal = { ...base, ...FACES[mood] }, asleep = mood === "asleep";
+  if (!asleep && mood !== "thinking") { goal.lx += gazeX; goal.ly += gazeY; }
+  if (mood === "thinking") goal.lx *= Math.sin(t / 900) > 0 ? 1 : -1;
+  for (const k in goal) {
+    vel[k] = (vel[k] || 0) + ((goal[k] - cur[k]) * 240 - (vel[k] || 0) * 19) * dt;
+    cur[k] += vel[k] * dt;
+  }
+  const p = { ...cur }, b = (t - blinkStart) / 170;
+  if (!asleep && b < 1) p.open *= Math.abs(b * 2 - 1);
+
+  const level = speechLevel(), s = Math.min(W / 230, H / 150) * .92;
+  const bob = asleep ? Math.sin(t / 1100) * 3 : -level * 5 + (mood === "excited" ? -Math.abs(Math.sin(t / 130)) * 7 : 0);
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.fillStyle = "#0B0D10";
+  g.fillRect(0, 0, W, H);
+  g.translate(W / 2 + p.lx * 20 * s, H / 2 + (p.ly * 12 + bob) * s);
+  g.scale(s, s);
+  eye(-54, -1, s, p, t, level);
+  eye(54, 1, s, p, t, level);
+}
+
+// ---------- Sound ----------
+let ctx, out, meter, meterData, mic, micSrc, micProc, playAt = 0;
+const playing = new Set();
+
+function setupAudio() {
+  if (ctx) return;
+  ctx = new AudioContext({ sampleRate: RATE });
+  out = ctx.createGain();
+  meter = ctx.createAnalyser();
+  meter.fftSize = 512;
+  meterData = new Float32Array(512);
+  out.connect(meter);
+  meter.connect(ctx.destination);
+}
+function speechLevel() {
+  if (!playing.size) return 0;
+  meter.getFloatTimeDomainData(meterData);
+  let sum = 0;
+  for (const v of meterData) sum += v * v;
+  return Math.min(1, Math.sqrt(sum / meterData.length) * 5);
+}
+function play(b64) {
+  const raw = atob(b64), n = raw.length >> 1;
+  if (!n) return;
+  const buf = ctx.createBuffer(1, n, RATE), d = buf.getChannelData(0);
+  for (let i = 0; i < n; i++) {
+    let v = raw.charCodeAt(2 * i) | (raw.charCodeAt(2 * i + 1) << 8);
+    if (v > 32767) v -= 65536;
+    d[i] = v / 32768;
+  }
+  const src = ctx.createBufferSource();
+  src.buffer = buf;
+  src.connect(out);
+  playAt = Math.max(playAt, ctx.currentTime + .06);
+  src.start(playAt);
+  playAt += buf.duration;
+  playing.add(src);
+  src.onended = () => { playing.delete(src); lastActive = performance.now(); };
+}
+function hush() {
+  for (const s of playing) { s.onended = null; try { s.stop(); } catch {} }
+  playing.clear();
+  playAt = 0;
+}
+function encode(f32) {
+  const bytes = new Uint8Array(f32.length * 2), view = new DataView(bytes.buffer);
+  for (let i = 0; i < f32.length; i++) view.setInt16(i * 2, Math.max(-1, Math.min(1, f32[i])) * 32767, true);
+  let s = "";
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s);
+}
+function startMic() {
+  micSrc = ctx.createMediaStreamSource(mic);
+  micProc = ctx.createScriptProcessor(2048, 1, 1); // simple, and works from a local file
+  micProc.onaudioprocess = e => {
+    if (state === "awake") send({ type: "input_audio_buffer.append", audio: encode(e.inputBuffer.getChannelData(0)) });
+  };
+  micSrc.connect(micProc);
+  micProc.connect(ctx.destination); // it outputs silence, but Chrome needs it connected to run
+}
+
+// ---------- Conversation ----------
+let key = "", ws, state = "asleep", lastActive = 0, wantSleep = false, respId = null, dropId = null, lock;
+const send = m => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(m)); };
+
+async function wake() {
+  if (state !== "asleep") return;
+  state = "waking";
+  wantSleep = false;
+  respId = dropId = null;
+  say("Waking up...");
+  setMood("sleepy");
+  try {
+    if (!navigator.mediaDevices) throw new Error("no-mic");
+    setupAudio();
+    ctx.resume();
+    mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  } catch (e) {
+    log("mic: " + e.name + " " + e.message);
+    return sleep(e.message === "no-mic" ? "Chrome blocks the microphone for a page opened this way." :
+      e.name === "NotAllowedError" ? "I need permission to use the microphone." : "I couldn't start the microphone.");
+  }
+  if (state !== "waking") return mic.getTracks().forEach(t => t.stop());
+  try { lock = await navigator.wakeLock.request("screen"); } catch {}
+
+  const sock = ws = new WebSocket("wss://openrouter.ai/api/alpha/realtime?model=" + MODEL,
+    ["realtime", "openai-insecure-api-key." + key]);
+  let opened = false;
+  sock.onopen = () => {
+    if (ws !== sock) return;
+    opened = true;
+    log("connected");
+    send({ type: "session.update", session: { type: "realtime", instructions: PERSONALITY,
+      audio: { input: { format: { type: "audio/pcm", rate: RATE } } }, tools: TOOLS, tool_choice: "auto" } });
+    send({ type: "response.create", response: { instructions: "You have just been woken up. Greet me in a few words." } });
+    state = "awake";
+    lastActive = performance.now();
+    setMood("neutral");
+    say("");
+    startMic();
+  };
+  sock.onmessage = e => { if (ws === sock && typeof e.data === "string") { let m; try { m = JSON.parse(e.data); } catch { return; } handle(m); } };
+  sock.onclose = e => {
+    log("closed " + e.code + " " + e.reason);
+    if (ws === sock) sleep(opened ? "Connection ended. Tap to wake me." : "Couldn't connect. Check your key and credit.");
+  };
+}
+
+function handle(m) {
+  const id = m.response_id || m.response?.id;
+  if (/audio\.delta$/.test(m.type)) {
+    if (id && id === dropId) return; // leftovers from a reply you interrupted
+    respId = id || respId;
+    lastActive = performance.now();
+    if (mood === "listening" || mood === "thinking") setMood("neutral");
+    return play(m.delta);
+  }
+  if (m.type !== "openrouter.keepalive") log(m.type + (m.error ? " " + JSON.stringify(m.error) : ""));
+  switch (m.type) {
+    case "input_audio_buffer.speech_started":
+      dropId = respId;
+      hush();
+      wantSleep = false;
+      lastActive = performance.now();
+      setMood("listening");
+      break;
+    case "input_audio_buffer.speech_stopped":
+      lastActive = performance.now();
+      setMood("thinking", 8000);
+      break;
+    case "response.function_call_arguments.done": {
+      let a = {};
+      try { a = JSON.parse(m.arguments || "{}"); } catch {}
+      log("  " + m.name + " " + (m.arguments || ""));
+      if (m.name === "set_expression" && FACES[a.expression]) setMood(a.expression, 7000);
+      if (m.name === "go_to_sleep") { wantSleep = true; setMood("sleepy"); lastActive = performance.now(); }
+      send({ type: "conversation.item.create", item: { type: "function_call_output", call_id: m.call_id, output: '{"ok":true}' } });
+      break;
+    }
+    case "error":
+      say(m.error?.message || "Something went wrong.");
+  }
+}
+
+function sleep(text = "Tap to wake me") {
+  const old = ws;
+  ws = null;
+  state = "asleep";
+  if (old) old.close();
+  hush();
+  if (micProc) { micProc.disconnect(); micSrc.disconnect(); micProc = null; }
+  if (mic) { mic.getTracks().forEach(t => t.stop()); mic = null; }
+  if (lock) { lock.release().catch(() => {}); lock = null; }
+  setMood("asleep");
+  say(text);
+}
+
+setInterval(() => {
+  if (state !== "awake" || playing.size) return;
+  const quiet = performance.now() - lastActive;
+  if (quiet > (wantSleep ? 1500 : SLEEP_AFTER)) sleep();
+}, 300);
+document.addEventListener("visibilitychange", () => { if (document.hidden && state === "awake") sleep(); });
+
+// ---------- Controls ----------
+cv.onclick = () => { if (state === "asleep") wake(); else sleep(); };
+$("logBtn").onclick = () => { $("log").hidden = !$("log").hidden; };
+try { const k = localStorage.getItem("robot-key"); if (k) { $("key").value = k; $("remember").checked = true; } } catch {}
+$("form").onsubmit = e => {
+  e.preventDefault();
+  key = $("key").value.trim();
+  if (!key) return $("key").focus();
+  try { $("remember").checked ? localStorage.setItem("robot-key", key) : localStorage.removeItem("robot-key"); } catch {}
+  $("setup").hidden = true;
+  document.documentElement.requestFullscreen?.().catch(() => {});
+  wake();
+};
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>
