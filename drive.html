@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0B0D10">
+<title>Caddy driver</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0B0D10; color: #dfe7ea; font: 17px/1.45 system-ui, sans-serif; }
+  #menu { max-width: 480px; margin: 0 auto; padding: 20px 20px 40px; box-sizing: border-box; }
+  h1 { font-size: 24px; margin: 0 0 4px; }
+  p { margin: 0 0 14px; color: #a9b7bc; }
+  button, input[type=text] { font: inherit; width: 100%; box-sizing: border-box; min-height: 50px; padding: 0 14px; border-radius: 12px; border: 1px solid #45525a; background: #171b20; color: #fff; }
+  button.main { background: #6FE3F5; color: #06242a; border: 0; font-weight: 600; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 10px 0; }
+  .row { display: flex; gap: 10px; align-items: center; min-height: 44px; margin: 6px 0; }
+  .row input { width: 22px; height: 22px; }
+  label.plan { display: block; margin: 18px 0 6px; }
+  #log { margin: 18px 0 0; padding: 12px; background: #171b20; border-radius: 12px; font: 14px/1.6 monospace; white-space: pre-wrap; overflow-wrap: anywhere; min-height: 3em; }
+  #stage { position: fixed; inset: 0; background: #000; touch-action: manipulation; }
+  [hidden] { display: none !important; }
+  #hint { position: absolute; inset: 0 0 45%; display: grid; place-content: center; justify-items: center; text-align: center; padding: 20px; gap: 6px; }
+  #arrow { width: 110px; height: 110px; }
+  #arrow path { fill: none; stroke: #2f8fa0; stroke-width: 9; stroke-linecap: round; stroke-linejoin: round; }
+  #what { font-size: 28px; font-weight: 600; color: #7fb9c4; }
+  #sub { color: #6d7d83; min-height: 1.5em; }
+  .patch { position: absolute; bottom: 0; width: 50%; height: 45%; background: #000; }
+  .patch.on { background: #fff; }
+  #pl { left: 0; } #pr { right: 0; }
+</style>
+</head>
+<body>
+<div id="menu">
+  <h1>Caddy driver</h1>
+  <p id="status">Not calibrated yet.</p>
+  <button class="main" id="cal">Calibrate</button>
+  <label class="row"><input id="pretend" type="checkbox" checked> I'm pretending to be the caddy</label>
+  <div class="grid" id="moves"></div>
+  <label class="plan" for="plan">Drive a plan</label>
+  <input id="plan" type="text" value="straight 2, left 30, straight 2" autocapitalize="off" autocomplete="off">
+  <div class="grid"><button id="go">Drive it</button><button id="clear">Clear log</button></div>
+  <div id="log" role="log"></div>
+</div>
+
+<div id="stage" hidden>
+  <div id="hint">
+    <svg id="arrow" viewBox="0 0 100 100" aria-hidden="true"><path id="shape"/></svg>
+    <div id="what" role="status"></div>
+    <div id="sub"></div>
+  </div>
+  <div class="patch" id="pl"></div><div class="patch" id="pr"></div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const sleepMs = ms => new Promise(r => setTimeout(r, ms));
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const log = t => { $("log").textContent = t + "\n" + $("log").textContent; };
+
+// ---------- Settings learned by calibrating ----------
+// swap: the left patch drives the right wheel. lag: seconds between a light changing and it reacting.
+// left, right: turning speed in degrees per second. drift: how fast it veers when both lights are on.
+let cfg = { done: false, swap: false, lag: .15, left: 60, right: 60, drift: 0 };
+try { cfg = { ...cfg, ...JSON.parse(localStorage.getItem("caddy") || "{}") }; } catch {}
+const save = () => { try { localStorage.setItem("caddy", JSON.stringify(cfg)); } catch {} };
+
+// ---------- Heading: total degrees turned, left is positive, however the phone is held ----------
+let yaw = 0, prevQ = null, lastEvent = 0, hist = [];
+
+function quat(alpha, beta, gamma) {
+  const r = Math.PI / 360, a = alpha * r, b = beta * r, c = gamma * r;
+  const cx = Math.cos(b), sx = Math.sin(b), cy = Math.cos(c), sy = Math.sin(c), cz = Math.cos(a), sz = Math.sin(a);
+  return [cx * cy * cz - sx * sy * sz, sx * cy * cz - cx * sy * sz, cx * sy * cz + sx * cy * sz, cx * cy * sz + sx * sy * cz]; // w x y z
+}
+addEventListener("deviceorientation", e => {
+  if (e.alpha === null || e.beta === null) return;
+  const q = quat(e.alpha, e.beta, e.gamma), now = performance.now();
+  if (prevQ) {
+    // only the part of the rotation about the vertical axis
+    const [w, x, y, z] = q, [W, X, Y, Z] = prevQ;
+    const dw = w * W + x * X + y * Y + z * Z, dz = -w * Z - x * Y + y * X + z * W;
+    let d = 2 * Math.atan2(dz, dw) * 180 / Math.PI;
+    if (d > 180) d -= 360;
+    if (d < -180) d += 360;
+    yaw += d;
+  }
+  prevQ = q;
+  lastEvent = now;
+  hist.push([now, yaw]);
+  while (hist.length > 2 && now - hist[1][0] > 100) hist.shift();
+});
+// degrees per second over the last 0.1 s
+function rate() {
+  if (hist.length < 2 || performance.now() - lastEvent > 300) return 0;
+  const a = hist[0], b = hist[hist.length - 1];
+  return b[0] > a[0] ? (b[1] - a[1]) / (b[0] - a[0]) * 1000 : 0;
+}
+async function sensorReady() {
+  let answer = "granted";
+  if (window.DeviceOrientationEvent?.requestPermission) { // some browsers ask first
+    answer = await DeviceOrientationEvent.requestPermission().catch(() => "denied");
+  }
+  for (let i = 0; i < 20 && performance.now() - lastEvent > 300; i++) await sleepMs(100);
+  if (!lastEvent || performance.now() - lastEvent > 300) throw new Error(answer === "granted" ?
+    "I'm not getting anything from the motion sensor." : "I need permission to use the motion sensor.");
+}
+
+// ---------- Lights ----------
+const patches = (l, r) => { $("pl").classList.toggle("on", !!l); $("pr").classList.toggle("on", !!r); };
+const off = () => { asked = 0; patches(0, 0); };
+function wheels(l, r) {
+  asked = l && r ? cfg.drift : r ? cfg.left : l ? -cfg.right : 0;
+  cfg.swap ? patches(r, l) : patches(l, r);
+}
+
+// Turning that the lights have asked for but that hasn't happened yet, in degrees
+let asked = 0, total = 0, sent = [];
+function track(dt) {
+  const now = performance.now();
+  total += asked * dt;
+  sent.push([now, total]);
+  while (sent.length > 1 && now - sent[1][0] >= cfg.lag * 1000) sent.shift();
+}
+const pending = () => sent.length ? total - sent[0][1] : 0;
+
+const SHAPES = {
+  left:     "M78 74A34 34 0 1 0 22 60M8 44L21 62L38 48",
+  right:    "M22 74A34 34 0 1 1 78 60M92 44L79 62L62 48",
+  straight: "M50 88V14M24 40L50 14L76 40",
+  stop:     "M28 28H72V72H28Z"
+};
+const WORDS = { left: "Turn left", right: "Turn right", straight: "Go straight", stop: "Stop" };
+let shown = "";
+function hint(kind, sub) {
+  if (sub !== undefined) $("sub").textContent = sub;
+  if (kind === shown) return;
+  shown = kind;
+  $("arrow").style.display = kind && $("pretend").checked ? "" : "none";
+  $("shape").setAttribute("d", SHAPES[kind] || "");
+  $("what").textContent = $("pretend").checked ? WORDS[kind] || "" : "";
+  if (kind === "stop" && $("pretend").checked) navigator.vibrate?.(80);
+}
+
+// ---------- Moves ----------
+let run = 0; // changes when a drive is stopped, which ends every loop below
+class Stopped extends Error {}
+async function frame(id) {
+  const t = performance.now();
+  await new Promise(requestAnimationFrame);
+  track((performance.now() - t) / 1000);
+  if (id !== run) throw new Stopped();
+  if (performance.now() - lastEvent > 500) throw new Error("The motion sensor stopped.");
+}
+async function pause(id, ms) { const t = performance.now(); while (performance.now() - t < ms) await frame(id); }
+
+// Lights off, then wait until it has really stopped turning
+async function settle(id) {
+  off();
+  hint("stop");
+  const t0 = performance.now();
+  let still = t0;
+  while (performance.now() - t0 < 3000) {
+    await frame(id);
+    if (Math.abs(rate()) > 6) still = performance.now();
+    if (performance.now() - still > 300) break;
+  }
+}
+
+// How long it kept turning after the light went off, given its turning speed
+async function coast(id, dir, speed) {
+  const y = yaw;
+  await settle(id);
+  return clamp((yaw - y) * dir / speed, 0, 1.5);
+}
+
+// dir: 1 is left, -1 is right. start is the heading to measure from.
+async function turn(id, dir, deg, start = yaw) {
+  const t0 = performance.now();
+  hint(dir > 0 ? "left" : "right", deg + "°");
+  while ((yaw - start + pending()) * dir < deg) {
+    wheels(dir < 0, dir > 0);
+    await frame(id);
+    if ((yaw - start) * dir < -35) throw new Error("It turned the wrong way. Calibrate again.");
+    if (performance.now() - t0 > 5000 + deg * 80) throw new Error("It didn't turn far enough in time.");
+  }
+  const lit = (performance.now() - t0) / 1000;
+  const lag = await coast(id, dir, dir > 0 ? cfg.left : cfg.right);
+  if (lit > cfg.lag * 2) { cfg.lag = cfg.lag * .7 + lag * .3; save(); } // short turns are too brief to learn from
+  return (yaw - start) * dir;
+}
+
+// Both lights on. If it drifts, one light goes off for a moment to bring it back.
+async function straight(id, sec, correct = true, start = yaw) {
+  const t0 = performance.now();
+  let fix = 0, fixes = 0;
+  while (performance.now() - t0 < sec * 1000) {
+    const err = yaw - start + pending();
+    if (correct && !fix && Math.abs(err) > 4) { fix = -Math.sign(err); fixes++; }
+    if (fix && err * fix > -1) fix = 0;
+    hint(fix ? (fix > 0 ? "left" : "right") : "straight", fix ? "just a little" : sec + " s");
+    wheels(fix <= 0, fix >= 0);
+    await frame(id);
+  }
+  await settle(id);
+  return { drift: yaw - start, fixes };
+}
+
+// ---------- Calibration ----------
+// Light one side of the screen and see what happens
+async function probe(id, side) {
+  const start = yaw, t0 = performance.now();
+  let t15 = 0;
+  hint(side === "left" ? "right" : "left", "light on the " + side); // a wheel on the left pushes it right
+  patches(side === "left", side === "right");
+  while (Math.abs(yaw - start) < 60) {
+    await frame(id);
+    if (!t15 && Math.abs(yaw - start) > 15) t15 = performance.now();
+    if (performance.now() - t0 > 12000) throw new Error("Nothing turned when the " + side + " light came on.");
+  }
+  const dir = Math.sign(yaw - start), speed = 45 / Math.max(.05, (performance.now() - t15) / 1000);
+  const lag = await coast(id, dir, speed);
+  await pause(id, 500);
+  return { dir, speed, lag };
+}
+
+async function calibrate(id) {
+  hint("", "Hold still...");
+  const y0 = yaw;
+  await pause(id, 1500);
+  if (Math.abs(yaw - y0) > 5) throw new Error("It was moving at the start. Keep it still and try again.");
+  const l = await probe(id, "left"), r = await probe(id, "right");
+  if (l.dir === r.dir) throw new Error("Both lights turned it the same way. Check the wheels, then try again.");
+  cfg.swap = l.dir > 0; // the left wheel should push it right
+  cfg.lag = (l.lag + r.lag) / 2;
+  cfg.left = (l.dir > 0 ? l : r).speed;
+  cfg.right = (l.dir > 0 ? r : l).speed;
+  cfg.drift = 0;
+  const a = await turn(id, 1, 90);
+  await pause(id, 500);
+  const b = await turn(id, -1, 90);
+  await pause(id, 500);
+  const s = await straight(id, 2, false);
+  cfg.drift = clamp(s.drift / 2, -40, 40);
+  cfg.done = true;
+  save();
+  log(["CALIBRATED",
+    "  lights: " + (cfg.swap ? "swapped" : "normal"),
+    "  turn speed: left " + Math.round(cfg.left) + "°/s, right " + Math.round(cfg.right) + "°/s",
+    "  reaction delay: " + cfg.lag.toFixed(2) + " s",
+    "  asked left 90°, got " + Math.round(a) + "°",
+    "  asked right 90°, got " + Math.round(b) + "°",
+    "  drift going straight: " + Math.abs(s.drift / 2).toFixed(1) + "°/s " + (s.drift > 0 ? "left" : "right")].join("\n"));
+}
+
+// ---------- Plans: "straight 2, left 30" (seconds for straight, degrees for turns) ----------
+const parse = text => [...text.toLowerCase().matchAll(/(left|right|straight)\s*(\d+(?:\.\d+)?)/g)].map(m => [m[1], +m[2]]);
+async function drive(id, steps) {
+  hint("", "Get ready...");
+  await pause(id, 1000);
+  let goal = yaw; // the heading the plan expects, so one move's error is fixed by the next
+  for (const [kind, n] of steps) {
+    if (kind === "straight") {
+      const s = await straight(id, clamp(n, 0, 20), true, goal);
+      log("straight " + n + " s: ended " + Math.abs(s.drift).toFixed(0) + "° off, " + s.fixes + (s.fixes === 1 ? " correction" : " corrections"));
+    } else {
+      const dir = kind === "left" ? 1 : -1, deg = clamp(n, 1, 360);
+      const got = await turn(id, dir, deg, goal);
+      goal += dir * deg;
+      log(kind + " " + n + "°: got " + Math.round(got) + "°");
+    }
+  }
+}
+
+// ---------- Running and stopping ----------
+let lock;
+async function start(job) {
+  const id = ++run;
+  try {
+    await sensorReady();
+    shown = null;
+    $("stage").hidden = false;
+    document.documentElement.requestFullscreen?.().catch(() => {});
+    navigator.wakeLock?.request("screen").then(l => { lock = l; }).catch(() => {});
+    await job(id);
+  } catch (e) {
+    log(e instanceof Stopped ? "Stopped." : e.message);
+  }
+  if (id === run) finish();
+}
+function finish() {
+  run++;
+  off();
+  $("stage").hidden = true;
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  lock?.release().catch(() => {});
+  lock = null;
+  showStatus();
+}
+function showStatus() {
+  $("status").textContent = cfg.done ? "Calibrated. Tap the screen while it's driving to stop." : "Not calibrated yet.";
+}
+$("stage").onclick = finish;
+document.addEventListener("visibilitychange", () => { if (document.hidden && !$("stage").hidden) finish(); });
+
+$("cal").onclick = () => start(calibrate);
+$("go").onclick = () => {
+  const steps = parse($("plan").value);
+  if (!steps.length) return log("Write a plan like: straight 2, left 30");
+  start(id => drive(id, steps));
+};
+$("clear").onclick = () => { $("log").textContent = ""; };
+for (const m of ["left 30", "right 30", "left 90", "right 90"]) {
+  const b = document.createElement("button");
+  b.textContent = m[0].toUpperCase() + m.slice(1) + "°";
+  b.onclick = () => start(id => drive(id, parse(m)));
+  $("moves").append(b);
+}
+showStatus();
+</script>
+</body>
+</html>
