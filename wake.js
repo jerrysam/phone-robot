@@ -1,4 +1,4 @@
-// Listens for "Yoda" on the phone itself. Nothing heard here leaves the device.
+// Listens for "Canal Club" on the phone itself. Nothing heard here leaves the device.
 import { initKWSModule, createKeywordSpotter } from "https://cdn.jsdelivr.net/npm/@sherpaw/kws@0.3.0/dist/core.js";
 
 const load = async name => {
@@ -6,7 +6,7 @@ const load = async name => {
   if (!res.ok) throw new Error(name + ": " + res.status);
   return new Uint8Array(await res.arrayBuffer());
 };
-const matches = ["▁ Y O D A", "▁ Y O ▁DA", "▁ Y O DER"].map(s => ({ tokens: s.split(" "), score: 1.5, threshold: .15 }));
+const matches = ["▁CAN AL ▁C LU B"].map(s => ({ tokens: s.split(" "), score: 1.5, threshold: .15 }));
 
 let spotter;
 onmessage = e => { // audio while asleep, or "reset" each time she falls asleep
@@ -22,7 +22,7 @@ try {
   encoder.set(a);
   encoder.set(b, a.length);
   for (const [name, data] of Object.entries({ encoder, decoder, joiner, tokens })) module.FS.writeFile("/" + name, data);
-  spotter = createKeywordSpotter(module, { keywords: [{ label: "Yoda", matches }],
+  spotter = createKeywordSpotter(module, { keywords: [{ label: "Canal Club", matches }],
     model: { encoder: "/encoder", decoder: "/decoder", joiner: "/joiner", tokens: "/tokens" } });
   postMessage({ ready: true });
 } catch (err) {

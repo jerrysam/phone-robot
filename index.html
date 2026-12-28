@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0B0D10">
-<title>Yoda</title>
+<title>Canal Club</title>
 <style>
   html, body { margin: 0; height: 100%; background: #0B0D10; color: #dfe7ea; font: 17px/1.45 system-ui, sans-serif; overflow: hidden; }
   #face { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: manipulation; }
@@ -38,10 +38,9 @@
 <script>
 // ---------- Settings ----------
 const MODEL = "google/gemini-4-live";
-const VOICE = "Algenib";
 const RATE = 24000;
 const SLEEP_AFTER = 30000; // ms of quiet before it sleeps
-const PERSONALITY = `Your name is Yoda. Talk like Yoda, slowly, in a low, croaky, ancient voice. You are a small, curious robot who lives in an old phone. Your only body is a pair of glowing blue eyes.
+const PERSONALITY = `Your name is Canal Club. You are a small, curious robot who lives in an old phone. Your only body is a pair of glowing blue eyes.
 Speak in short, playful sentences, usually one or two. Get excited easily, and sound a bit grumpy when you're bored.
 Show how you feel by calling set_expression, at most once per reply, as you start speaking. Never mention the function or read out its result.
 You have a camera, but it stays off until you call look, which takes one photo. Look when you're curious, or when seeing would help you answer. Don't look more than you need to, and never pretend to see something you haven't just looked at.
@@ -221,10 +220,10 @@ async function startMic() {
 let ears;
 function startEars() {
   say("Loading my ears...");
-  ears = new Worker("wake.js", { type: "module" });
+  ears = new Worker("wake.js?v=6", { type: "module" });
   ears.onmessage = e => {
-    if (e.data.ready) { log("listening for Yoda"); if (state === "asleep") say("Say \"Yoda\" to wake me"); }
-    if (e.data.heard && state === "asleep") { log("heard Yoda"); wake(); }
+    if (e.data.ready) { log("listening for Canal Club"); if (state === "asleep") say("Say \"Canal Club\" to wake me"); }
+    if (e.data.heard && state === "asleep") { log("heard Canal Club"); wake(); }
     if (e.data.error) earsFailed(e.data.error);
   };
   ears.onerror = e => earsFailed(e.message || "couldn't load");
@@ -292,7 +291,7 @@ function wake() {
     opened = true;
     log("connected");
     send({ type: "session.update", session: { type: "realtime", instructions: PERSONALITY,
-      audio: { input: { format: { type: "audio/pcm", rate: RATE } }, output: { voice: VOICE } }, tools: TOOLS, tool_choice: "auto" } });
+      audio: { input: { format: { type: "audio/pcm", rate: RATE } } }, tools: TOOLS, tool_choice: "auto" } });
     send({ type: "response.create", response: { instructions: "You have just been woken up. Greet me in a few words." } });
     state = "awake";
     lastActive = performance.now();
@@ -302,7 +301,7 @@ function wake() {
   sock.onmessage = e => { if (ws === sock && typeof e.data === "string") { let m; try { m = JSON.parse(e.data); } catch { return; } handle(m); } };
   sock.onclose = e => {
     log("closed " + e.code + " " + e.reason);
-    if (ws === sock) sleep(opened ? "Connection ended (" + e.code + (e.reason ? ": " + e.reason : "") + "). Say Yoda to wake me." : "Couldn't connect. Check your key and credit.");
+    if (ws === sock) sleep(opened ? "Connection ended (" + e.code + (e.reason ? ": " + e.reason : "") + "). Say Canal Club to wake me." : "Couldn't connect. Check your key and credit.");
   };
 }
 
@@ -343,7 +342,7 @@ function handle(m) {
   }
 }
 
-function sleep(text = "Say \"Yoda\" to wake me") {
+function sleep(text = "Say \"Canal Club\" to wake me") {
   const old = ws;
   ws = null;
   state = "asleep";
