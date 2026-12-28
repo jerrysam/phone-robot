@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Speed test</title>
+<style>
+  body { margin: 0; padding: 24px 20px; background: #0B0D10; color: #dfe7ea; font: 18px/1.45 -apple-system, system-ui, sans-serif; }
+  button { font: inherit; font-weight: 600; width: 100%; min-height: 54px; border: 0; border-radius: 12px; background: #6FE3F5; color: #06242a; }
+  button:disabled { opacity: .5; }
+  #big { font-size: 52px; font-weight: 700; margin: 24px 0 0; color: #6FE3F5; }
+  #info { font: 13px/1.5 monospace; color: #8fa0a6; overflow-wrap: anywhere; margin-top: 24px; }
+</style>
+</head>
+<body>
+<h1>Can this phone listen for "Canal Club"?</h1>
+<button id="go">Start test</button>
+<div id="big"></div>
+<p id="say" role="status">No microphone or key needed. It downloads about 15 MB.</p>
+<div id="info"></div>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.17.3/dist/ort.wasm.min.js" crossorigin="anonymous"></script>
+<script>
+var INPUTS = [["x","float32",[1,45,80]],["cached_key_0","float32",[64,1,128]],["cached_nonlin_attn_0","float32",[1,1,64,96]],["cached_val1_0","float32",[64,1,48]],["cached_val2_0","float32",[64,1,48]],["cached_conv1_0","float32",[1,128,15]],["cached_conv2_0","float32",[1,128,15]],["cached_key_1","float32",[32,1,128]],["cached_nonlin_attn_1","float32",[1,1,32,96]],["cached_val1_1","float32",[32,1,48]],["cached_val2_1","float32",[32,1,48]],["cached_conv1_1","float32",[1,128,15]],["cached_conv2_1","float32",[1,128,15]],["cached_key_2","float32",[16,1,128]],["cached_nonlin_attn_2","float32",[1,1,16,96]],["cached_val1_2","float32",[16,1,48]],["cached_val2_2","float32",[16,1,48]],["cached_conv1_2","float32",[1,128,7]],["cached_conv2_2","float32",[1,128,7]],["cached_key_3","float32",[8,1,256]],["cached_nonlin_attn_3","float32",[1,1,8,96]],["cached_val1_3","float32",[8,1,96]],["cached_val2_3","float32",[8,1,96]],["cached_conv1_3","float32",[1,128,7]],["cached_conv2_3","float32",[1,128,7]],["cached_key_4","float32",[16,1,128]],["cached_nonlin_attn_4","float32",[1,1,16,96]],["cached_val1_4","float32",[16,1,48]],["cached_val2_4","float32",[16,1,48]],["cached_conv1_4","float32",[1,128,7]],["cached_conv2_4","float32",[1,128,7]],["cached_key_5","float32",[32,1,128]],["cached_nonlin_attn_5","float32",[1,1,32,96]],["cached_val1_5","float32",[32,1,48]],["cached_val2_5","float32",[32,1,48]],["cached_conv1_5","float32",[1,128,15]],["cached_conv2_5","float32",[1,128,15]],["embed_states","float32",[1,128,3,19]],["processed_lens","int64",[1]]];
+var $ = function (id) { return document.getElementById(id); };
+var say = function (t) { $("say").textContent = t; };
+var CHUNK = 320; // ms of sound the model hears at a time
+window.onerror = function (m) { say("Failed: " + m); };
+
+async function load(name) {
+  var r = await fetch(name);
+  if (!r.ok) throw new Error(name + " " + r.status);
+  return new Uint8Array(await r.arrayBuffer());
+}
+async function test() {
+  ort.env.wasm.simd = false; // the part old iPhones don't have
+  ort.env.wasm.numThreads = 1;
+  ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.17.3/dist/";
+  say("Downloading...");
+  var a = await load("wake-encoder.0"), b = await load("wake-encoder.1");
+  var model = new Uint8Array(a.length + b.length);
+  model.set(a); model.set(b, a.length);
+  say("Starting the engine...");
+  var s = await ort.InferenceSession.create(model, { executionProviders: ["wasm"] });
+  var feeds = {};
+  INPUTS.forEach(function (i, n) {
+    var size = i[2].reduce(function (x, y) { return x * y; }, 1);
+    var data = i[1] === "int64" ? new BigInt64Array(size) : new Float32Array(size);
+    if (n === 0) for (var k = 0; k < size; k++) data[k] = Math.random() * 6 - 9;
+    feeds[i[0]] = new ort.Tensor(i[1], data, i[2]);
+  });
+  var times = [], RUNS = 60;
+  for (var n = 0; n < RUNS + 3; n++) {
+    var t = performance.now();
+    await s.run(feeds);
+    if (n >= 3) times.push(performance.now() - t);
+    say("Testing " + Math.max(0, n - 2) + " of " + RUNS);
+    await new Promise(function (r) { setTimeout(r, 0); });
+  }
+  times.sort(function (x, y) { return x - y; });
+  var mid = times[RUNS >> 1], slow = times[Math.floor(RUNS * .95)], load_ = Math.round(slow / CHUNK * 100);
+  $("big").textContent = load_ + "%";
+  say(load_ <= 50 ? "Fast enough. That's how much of the phone it would use to listen." :
+      load_ <= 85 ? "Borderline. It could work, but the phone would be busy and warm." :
+      "Too slow to keep up with live sound.");
+  $("info").textContent = "typical " + mid.toFixed(0) + " ms, slow " + slow.toFixed(0) + " ms, limit " + CHUNK + " ms | " + navigator.userAgent;
+}
+$("go").onclick = function () {
+  $("go").disabled = true;
+  test().catch(function (e) { say("Failed: " + (e.message || e)); $("info").textContent = navigator.userAgent; })
+    .then(function () { $("go").disabled = false; });
+};
+</script>
+</body>
+</html>
