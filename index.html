@@ -37,10 +37,11 @@
 
 <script>
 // ---------- Settings ----------
-const MODEL = "google/gemini-3.8-live";
+const MODEL = "google/gemini-4-live";
+const VOICE = "Algenib";
 const RATE = 24000;
 const SLEEP_AFTER = 30000; // ms of quiet before it sleeps
-const PERSONALITY = `Your name is Yoda. Talk like Yoda. You are a small, curious robot who lives in an old phone. Your only body is a pair of glowing blue eyes.
+const PERSONALITY = `Your name is Yoda. Talk like Yoda, slowly, in a low, croaky, ancient voice. You are a small, curious robot who lives in an old phone. Your only body is a pair of glowing blue eyes.
 Speak in short, playful sentences, usually one or two. Get excited easily, and sound a bit grumpy when you're bored.
 Show how you feel by calling set_expression, at most once per reply, as you start speaking. Never mention the function or read out its result.
 You have a camera, but it stays off until you call look, which takes one photo. Look when you're curious, or when seeing would help you answer. Don't look more than you need to, and never pretend to see something you haven't just looked at.
@@ -291,7 +292,7 @@ function wake() {
     opened = true;
     log("connected");
     send({ type: "session.update", session: { type: "realtime", instructions: PERSONALITY,
-      audio: { input: { format: { type: "audio/pcm", rate: RATE } } }, tools: TOOLS, tool_choice: "auto" } });
+      audio: { input: { format: { type: "audio/pcm", rate: RATE } }, output: { voice: VOICE } }, tools: TOOLS, tool_choice: "auto" } });
     send({ type: "response.create", response: { instructions: "You have just been woken up. Greet me in a few words." } });
     state = "awake";
     lastActive = performance.now();
