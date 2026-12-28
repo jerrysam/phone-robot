@@ -12,11 +12,16 @@
   #setup { position: fixed; inset: 0; display: grid; place-content: center; padding: 24px; background: #0B0D10; }
   #setup[hidden], #log[hidden] { display: none; }
   #setup form { width: min(340px, 86vw); }
-  input[type=password], button { font: inherit; width: 100%; box-sizing: border-box; min-height: 50px; padding: 0 14px; border-radius: 12px; border: 1px solid #45525a; margin: 8px 0; }
-  input[type=password] { background: #171b20; color: #fff; }
+  input[type=password], input[type=text], button { font: inherit; width: 100%; box-sizing: border-box; min-height: 50px; padding: 0 14px; border-radius: 12px; border: 1px solid #45525a; margin: 8px 0; }
+  input[type=password], input[type=text] { background: #171b20; color: #fff; }
   button { background: #6FE3F5; color: #06242a; border: 0; font-weight: 600; }
   .row { display: flex; gap: 10px; align-items: center; margin: 8px 0; min-height: 44px; }
   .row input { width: 22px; height: 22px; }
+  #wifi { position: fixed; inset: 0; display: grid; place-content: center; justify-items: center; gap: 14px; background: #0B0D10; text-align: center; padding: 16px; }
+  #wifi[hidden] { display: none; }
+  #qr { width: min(80vw, 62vh); background: #fff; border-radius: 16px; overflow: hidden; }
+  #qr svg { display: block; width: 100%; height: auto; }
+  #wifiText { font: 20px/1.4 monospace; overflow-wrap: anywhere; white-space: pre-line; }
   #logBtn { position: fixed; top: max(8px, env(safe-area-inset-top)); right: 8px; width: 48px; min-height: 48px; background: none; color: #45525a; margin: 0; }
   #log { position: fixed; inset: 64px 12px 90px; overflow: auto; background: #171b20; border-radius: 12px; padding: 12px; font: 12px/1.5 monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>
@@ -24,17 +29,23 @@
 <body>
 <canvas id="face" role="img" aria-label="Robot face. Tap to wake or sleep."></canvas>
 <div id="msg" role="status"></div>
+<div id="wifi" hidden><div id="qr"></div><div id="wifiText"></div></div>
 <div id="log" hidden></div>
 <button id="logBtn" aria-label="Show or hide the log">?</button>
 <div id="setup">
   <form id="form">
     <label for="key">OpenRouter key</label>
     <input id="key" type="password" autocomplete="off" placeholder="sk-or-...">
-    <label class="row"><input id="remember" type="checkbox"> Remember it on this phone</label>
+    <label for="ssid">WiFi name</label>
+    <input id="ssid" type="text" autocomplete="off" value="Canal Club">
+    <label for="wifiPass">WiFi password</label>
+    <input id="wifiPass" type="password" autocomplete="off">
+    <label class="row"><input id="remember" type="checkbox"> Remember on this phone</label>
     <button>Start</button>
   </form>
 </div>
 
+<script src="qr.js?v=7"></script>
 <script>
 // ---------- Settings ----------
 const MODEL = "google/gemini-4-live";
@@ -44,6 +55,7 @@ const PERSONALITY = `Your name is Canal Club. You are a small, curious robot who
 Speak in short, playful sentences, usually one or two. Get excited easily, and sound a bit grumpy when you're bored.
 Show how you feel by calling set_expression, at most once per reply, as you start speaking. Never mention the function or read out its result.
 You have a camera, but it stays off until you call look, which takes one photo. Look when you're curious, or when seeing would help you answer. Don't look more than you need to, and never pretend to see something you haven't just looked at.
+When someone asks for the WiFi, call show_wifi, then tell them the network and password.
 When the person says goodbye or tells you to sleep, say a very short goodbye and call go_to_sleep.`;
 
 // ---------- Expressions ----------
@@ -71,6 +83,8 @@ const TOOLS = [
     parameters: { type: "object", required: ["question"], properties: {
       question: { type: "string", description: "What you want to find out." },
       camera: { type: "string", enum: ["front", "back"], description: "front sees whoever is facing you (the usual choice), back sees behind you." } } } },
+  { type: "function", name: "show_wifi", description: "Get the WiFi name and password, and show a QR code to join it on your screen.",
+    parameters: { type: "object", properties: {} } },
   { type: "function", name: "go_to_sleep", description: "End the conversation and go to sleep.",
     parameters: { type: "object", properties: {} } }
 ];
@@ -220,16 +234,37 @@ async function startMic() {
 let ears;
 function startEars() {
   say("Loading my ears...");
-  ears = new Worker("wake.js?v=6", { type: "module" });
+  ears = new Worker("wake.js?v=7", { type: "module" });
   ears.onmessage = e => {
     if (e.data.ready) { log("listening for Canal Club"); if (state === "asleep") say("Say \"Canal Club\" to wake me"); }
-    if (e.data.heard && state === "asleep") { log("heard Canal Club"); wake(); }
+    if (e.data.heard && state === "asleep") { log("heard Canal Club"); spokenTo(); wake(); }
     if (e.data.error) earsFailed(e.data.error);
   };
   ears.onerror = e => earsFailed(e.message || "couldn't load");
 }
 function earsFailed(why) { log("wake word: " + why); say("Wake word failed: " + why); }
 const keepScreenOn = () => navigator.wakeLock.request("screen").catch(e => log("screen lock: " + e.message));
+
+// ---------- WiFi ----------
+// The password is only ever kept on this phone, never in this file
+let wifiAt = 0, wifiTimer;
+function showWifi() {
+  const name = $("ssid").value, pass = $("wifiPass").value;
+  if (!name || !pass) return { ok: false, error: "No WiFi password has been saved on this phone." };
+  const esc = t => t.replace(/([\\;,:"])/g, "\\$1"), code = qrcode(0, "M");
+  code.addData("WIFI:T:WPA;S:" + esc(name) + ";P:" + esc(pass) + ";;");
+  code.make();
+  $("qr").innerHTML = code.createSvgTag({ cellSize: 4, margin: 16, scalable: true });
+  $("wifiText").textContent = name + "\n" + pass;
+  $("wifi").hidden = false;
+  wifiAt = performance.now();
+  clearTimeout(wifiTimer);
+  wifiTimer = setTimeout(hideWifi, 60000);
+  return { ok: true, network: name, password: pass, note: "A QR code is on your screen. Say the password clearly, mentioning capitals, symbols and that it has no spaces." };
+}
+function hideWifi() { $("wifi").hidden = true; clearTimeout(wifiTimer); }
+const spokenTo = () => { if (performance.now() - wifiAt > 10000) hideWifi(); };
+$("wifi").onclick = hideWifi;
 
 // ---------- Sight ----------
 async function takePhoto(facingMode) {
@@ -317,6 +352,7 @@ function handle(m) {
   if (m.type !== "openrouter.keepalive") log(m.type + (m.error ? " " + JSON.stringify(m.error) : ""));
   switch (m.type) {
     case "input_audio_buffer.speech_started":
+      spokenTo();
       dropId = respId;
       hush();
       wantSleep = false;
@@ -334,6 +370,7 @@ function handle(m) {
       if (m.name === "set_expression" && FACES[a.expression]) setMood(a.expression, 7000);
       if (m.name === "go_to_sleep") { wantSleep = true; setMood("sleepy"); lastActive = performance.now(); }
       if (m.name === "look") look(m.call_id, a);
+      else if (m.name === "show_wifi") reply(m.call_id, showWifi());
       else reply(m.call_id, { ok: true });
       break;
     }
@@ -366,12 +403,13 @@ document.addEventListener("visibilitychange", () => {
 // ---------- Controls ----------
 cv.onclick = () => { if (!ears) return; if (state === "asleep") wake(); else sleep(); };
 $("logBtn").onclick = () => { $("log").hidden = !$("log").hidden; };
-try { const k = localStorage.getItem("robot-key"); if (k) { $("key").value = k; $("remember").checked = true; } } catch {}
+const SAVED = { key: "robot-key", ssid: "robot-ssid", wifiPass: "robot-wifi" };
+try { for (const id in SAVED) { const v = localStorage.getItem(SAVED[id]); if (v) { $(id).value = v; $("remember").checked = true; } } } catch {}
 $("form").onsubmit = async e => {
   e.preventDefault();
   key = $("key").value.trim();
   if (!key) return $("key").focus();
-  try { $("remember").checked ? localStorage.setItem("robot-key", key) : localStorage.removeItem("robot-key"); } catch {}
+  try { for (const id in SAVED) $("remember").checked ? localStorage.setItem(SAVED[id], $(id).value.trim()) : localStorage.removeItem(SAVED[id]); } catch {}
   $("setup").hidden = true;
   document.documentElement.requestFullscreen?.().catch(() => {});
   try { await startMic(); }
