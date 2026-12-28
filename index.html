@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0B0D10">
-<title>Robot</title>
+<title>Yoda</title>
 <style>
   html, body { margin: 0; height: 100%; background: #0B0D10; color: #dfe7ea; font: 17px/1.45 system-ui, sans-serif; overflow: hidden; }
   #face { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: manipulation; }
@@ -40,7 +40,7 @@
 const MODEL = "google/gemini-3.8-live";
 const RATE = 24000;
 const SLEEP_AFTER = 30000; // ms of quiet before it sleeps
-const PERSONALITY = `You are a small, curious robot who lives in an old phone. Your only body is a pair of glowing blue eyes.
+const PERSONALITY = `Your name is Yoda. Talk like Yoda. You are a small, curious robot who lives in an old phone. Your only body is a pair of glowing blue eyes.
 Speak in short, playful sentences, usually one or two. Get excited easily, and sound a bit grumpy when you're bored.
 Show how you feel by calling set_expression, at most once per reply, as you start speaking. Never mention the function or read out its result.
 You have a camera, but it stays off until you call look, which takes one photo. Look when you're curious, or when seeing would help you answer. Don't look more than you need to, and never pretend to see something you haven't just looked at.
@@ -201,15 +201,35 @@ function encode(f32) {
   for (const b of bytes) s += String.fromCharCode(b);
   return btoa(s);
 }
-function startMic() {
+async function startMic() {
+  setupAudio();
+  ctx.resume();
+  mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
   micSrc = ctx.createMediaStreamSource(mic);
   micProc = ctx.createScriptProcessor(2048, 1, 1); // simple, and works from a local file
   micProc.onaudioprocess = e => {
-    if (state === "awake") send({ type: "input_audio_buffer.append", audio: encode(e.inputBuffer.getChannelData(0)) });
+    const audio = e.inputBuffer.getChannelData(0);
+    if (state === "awake") send({ type: "input_audio_buffer.append", audio: encode(audio) });
+    if (state === "asleep") ears.postMessage({ audio: audio.map(v => Math.max(-1, Math.min(1, v))), rate: RATE });
   };
   micSrc.connect(micProc);
   micProc.connect(ctx.destination); // it outputs silence, but Chrome needs it connected to run
 }
+
+// ---------- Wake word ----------
+let ears;
+function startEars() {
+  say("Loading my ears...");
+  ears = new Worker("wake.js", { type: "module" });
+  ears.onmessage = e => {
+    if (e.data.ready) { log("listening for Yoda"); if (state === "asleep") say("Say \"Yoda\" to wake me"); }
+    if (e.data.heard && state === "asleep") { log("heard Yoda"); wake(); }
+    if (e.data.error) earsFailed(e.data.error);
+  };
+  ears.onerror = e => earsFailed(e.message || "couldn't load");
+}
+function earsFailed(why) { log("wake word: " + why); say("Wake word failed: " + why); }
+const keepScreenOn = () => navigator.wakeLock.request("screen").catch(e => log("screen lock: " + e.message));
 
 // ---------- Sight ----------
 async function takePhoto(facingMode) {
@@ -253,29 +273,16 @@ async function look(id, a) {
 }
 // ---------- Conversation ----------
 const reply = (call_id, result) => send({ type: "conversation.item.create", item: { type: "function_call_output", call_id, output: JSON.stringify(result) } });
-let key = "", ws, state = "asleep", lastActive = 0, wantSleep = false, respId = null, dropId = null, lock;
+let key = "", ws, state = "asleep", lastActive = 0, wantSleep = false, respId = null, dropId = null;
 const send = m => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(m)); };
 
-async function wake() {
+function wake() {
   if (state !== "asleep") return;
   state = "waking";
   wantSleep = false;
   respId = dropId = null;
   say("Waking up...");
   setMood("sleepy");
-  try {
-    if (!navigator.mediaDevices) throw new Error("no-mic");
-    setupAudio();
-    ctx.resume();
-    mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
-  } catch (e) {
-    log("mic: " + e.name + " " + e.message);
-    return sleep(e.message === "no-mic" ? "Chrome blocks the microphone for a page opened this way." :
-      e.name === "NotAllowedError" ? "I need permission to use the microphone." : "I couldn't start the microphone.");
-  }
-  if (state !== "waking") return mic.getTracks().forEach(t => t.stop());
-  try { lock = await navigator.wakeLock.request("screen"); } catch {}
-
   const sock = ws = new WebSocket("wss://openrouter.ai/api/alpha/realtime?model=" + MODEL,
     ["realtime", "openai-insecure-api-key." + key]);
   let opened = false;
@@ -290,12 +297,11 @@ async function wake() {
     lastActive = performance.now();
     setMood("neutral");
     say("");
-    startMic();
   };
   sock.onmessage = e => { if (ws === sock && typeof e.data === "string") { let m; try { m = JSON.parse(e.data); } catch { return; } handle(m); } };
   sock.onclose = e => {
     log("closed " + e.code + " " + e.reason);
-    if (ws === sock) sleep(opened ? "Connection ended (" + e.code + (e.reason ? ": " + e.reason : "") + "). Tap to wake me." : "Couldn't connect. Check your key and credit.");
+    if (ws === sock) sleep(opened ? "Connection ended (" + e.code + (e.reason ? ": " + e.reason : "") + "). Say Yoda to wake me." : "Couldn't connect. Check your key and credit.");
   };
 }
 
@@ -336,15 +342,13 @@ function handle(m) {
   }
 }
 
-function sleep(text = "Tap to wake me") {
+function sleep(text = "Say \"Yoda\" to wake me") {
   const old = ws;
   ws = null;
   state = "asleep";
   if (old) old.close();
   hush();
-  if (micProc) { micProc.disconnect(); micSrc.disconnect(); micProc = null; }
-  if (mic) { mic.getTracks().forEach(t => t.stop()); mic = null; }
-  if (lock) { lock.release().catch(() => {}); lock = null; }
+  ears.postMessage("reset");
   setMood("asleep");
   say(text);
 }
@@ -354,20 +358,26 @@ setInterval(() => {
   const quiet = performance.now() - lastActive;
   if (quiet > (wantSleep ? 1500 : SLEEP_AFTER)) sleep();
 }, 300);
-document.addEventListener("visibilitychange", () => { if (document.hidden && state === "awake") sleep(); });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { if (state === "awake") sleep(); }
+  else if (mic) { ctx.resume(); keepScreenOn(); }
+});
 
 // ---------- Controls ----------
-cv.onclick = () => { if (state === "asleep") wake(); else sleep(); };
+cv.onclick = () => { if (!ears) return; if (state === "asleep") wake(); else sleep(); };
 $("logBtn").onclick = () => { $("log").hidden = !$("log").hidden; };
 try { const k = localStorage.getItem("robot-key"); if (k) { $("key").value = k; $("remember").checked = true; } } catch {}
-$("form").onsubmit = e => {
+$("form").onsubmit = async e => {
   e.preventDefault();
   key = $("key").value.trim();
   if (!key) return $("key").focus();
   try { $("remember").checked ? localStorage.setItem("robot-key", key) : localStorage.removeItem("robot-key"); } catch {}
   $("setup").hidden = true;
   document.documentElement.requestFullscreen?.().catch(() => {});
-  wake();
+  try { await startMic(); }
+  catch (err) { log("mic: " + err.name + " " + err.message); return say("Microphone failed: " + err.message); }
+  keepScreenOn();
+  startEars();
 };
 requestAnimationFrame(draw);
 </script>
