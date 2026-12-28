@@ -355,7 +355,6 @@ function handle(m) {
       spokenTo();
       dropId = respId;
       hush();
-      wantSleep = false;
       lastActive = performance.now();
       setMood("listening");
       break;
@@ -371,7 +370,7 @@ function handle(m) {
       if (m.name === "go_to_sleep") { wantSleep = true; setMood("sleepy"); lastActive = performance.now(); }
       if (m.name === "look") look(m.call_id, a);
       else if (m.name === "show_wifi") reply(m.call_id, showWifi());
-      else reply(m.call_id, { ok: true });
+      else if (m.name !== "go_to_sleep") reply(m.call_id, { ok: true }); // answering would make it say goodnight again
       break;
     }
     case "error":
